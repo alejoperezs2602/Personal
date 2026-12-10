@@ -1,0 +1,8 @@
+node_modules/
+.next/
+out/
+.env*.local
+data/responses.json
+public/fotos/*.HEIC
+public/fotos/0167FB97-*.JPEG
+*.log
