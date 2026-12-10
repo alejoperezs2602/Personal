@@ -1,4 +1,5 @@
 import { promises as fs } from "fs";
+import os from "os";
 import path from "path";
 
 export interface DateResponseRecord {
@@ -33,17 +34,44 @@ const DEFAULT_STORE: StoreData = {
 };
 
 const STORE_KEY = "propuesta_cita_store_v1";
-const DATA_DIR = path.join(process.cwd(), "data");
-const DATA_FILE = path.join(DATA_DIR, "responses.json");
+
+function getLocalFilePath(): string {
+  // En Vercel el directorio del proyecto (/var/task) es solo lectura; /tmp sí permite escritura temporal
+  if (process.env.VERCEL) {
+    return path.join(os.tmpdir(), "propuesta-cita-responses.json");
+  }
+  return path.join(process.cwd(), "data", "responses.json");
+}
 
 function getRedisConfig(): { url: string; token: string } | null {
-  const url =
-    process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || "";
-  const token =
-    process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || "";
-  if (url && token) {
-    return { url, token };
+  const directPairs: Array<[string | undefined, string | undefined]> = [
+    [process.env.UPSTASH_REDIS_REST_URL, process.env.UPSTASH_REDIS_REST_TOKEN],
+    [process.env.KV_REST_API_URL, process.env.KV_REST_API_TOKEN],
+  ];
+
+  for (const [url, token] of directPairs) {
+    if (url && token) {
+      return { url: url.replace(/\/+$/, ""), token };
+    }
   }
+
+  // También detectar prefijos personalizados creados en Vercel Storage (ej. CITA_KV_REST_API_URL)
+  const envKeys = Object.keys(process.env);
+  for (const key of envKeys) {
+    if (key.endsWith("_KV_REST_API_URL")) {
+      const prefix = key.slice(0, -"_KV_REST_API_URL".length);
+      const url = process.env[key];
+      const token = process.env[`${prefix}_KV_REST_API_TOKEN`];
+      if (url && token) return { url: url.replace(/\/+$/, ""), token };
+    }
+    if (key.endsWith("_REDIS_REST_URL")) {
+      const prefix = key.slice(0, -"_REDIS_REST_URL".length);
+      const url = process.env[key];
+      const token = process.env[`${prefix}_REDIS_REST_TOKEN`];
+      if (url && token) return { url: url.replace(/\/+$/, ""), token };
+    }
+  }
+
   return null;
 }
 
@@ -51,23 +79,41 @@ export function getStorageMode(): "cloud" | "local" {
   return getRedisConfig() ? "cloud" : "local";
 }
 
-async function readUpstash(): Promise<StoreData> {
-  const { url, token } = getRedisConfig()!;
+async function runUpstashCommand<T = unknown>(
+  command: string[]
+): Promise<{ result?: T; error?: string }> {
+  const config = getRedisConfig();
+  if (!config) {
+    throw new Error("Upstash Redis config missing");
+  }
 
-  const res = await fetch(`${url}/get/${STORE_KEY}`, {
-    headers: { Authorization: `Bearer ${token}` },
+  const res = await fetch(config.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${config.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(command),
     cache: "no-store",
   });
 
   if (!res.ok) {
-    throw new Error(`Upstash read failed: ${res.status}`);
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Upstash command failed (${res.status}): ${errText}`);
   }
 
-  const json = (await res.json()) as { result?: string | null };
+  return (await res.json()) as { result?: T; error?: string };
+}
+
+async function readUpstash(): Promise<StoreData> {
+  const json = await runUpstashCommand<string | null>(["GET", STORE_KEY]);
   if (!json.result) return { ...DEFAULT_STORE };
 
   try {
-    const parsed = JSON.parse(json.result) as StoreData;
+    const parsed =
+      typeof json.result === "string"
+        ? (JSON.parse(json.result) as StoreData)
+        : (json.result as unknown as StoreData);
     return {
       responses: Array.isArray(parsed.responses) ? parsed.responses : [],
       visits: Array.isArray(parsed.visits) ? parsed.visits : [],
@@ -78,25 +124,19 @@ async function readUpstash(): Promise<StoreData> {
 }
 
 async function writeUpstash(data: StoreData): Promise<void> {
-  const { url, token } = getRedisConfig()!;
-
-  const res = await fetch(`${url}/set/${STORE_KEY}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(JSON.stringify(data)),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Upstash write failed: ${res.status}`);
+  const json = await runUpstashCommand<string>([
+    "SET",
+    STORE_KEY,
+    JSON.stringify(data),
+  ]);
+  if (json.error) {
+    throw new Error(`Upstash SET error: ${json.error}`);
   }
 }
 
 async function readLocalFile(): Promise<StoreData> {
   try {
-    const raw = await fs.readFile(DATA_FILE, "utf-8");
+    const raw = await fs.readFile(getLocalFilePath(), "utf-8");
     const parsed = JSON.parse(raw) as StoreData;
     return {
       responses: Array.isArray(parsed.responses) ? parsed.responses : [],
@@ -108,8 +148,9 @@ async function readLocalFile(): Promise<StoreData> {
 }
 
 async function writeLocalFile(data: StoreData): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(DATA_FILE, JSON.stringify(data, null, 2), "utf-8");
+  const targetFile = getLocalFilePath();
+  await fs.mkdir(path.dirname(targetFile), { recursive: true });
+  await fs.writeFile(targetFile, JSON.stringify(data, null, 2), "utf-8");
 }
 
 export async function getStore(): Promise<StoreData> {
